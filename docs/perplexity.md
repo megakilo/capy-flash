@@ -65,10 +65,11 @@ gathers the complete logits and computes the target log-probabilities as on one 
 metric and report are unchanged; the report's `execution` block adds `tp` and `devices`.
 `--embedding-host` reads the token embedding table in place from one pinned host copy instead of a
 copy on each GPU, with identical scores ([serving guide](serving/options.md#two-gpus)); the report's
-`execution` block then adds `"embedding_host": true`.
+`execution` block then adds `"embedding_host": true`. `--experts resident` keeps every routed expert
+on the GPUs (required for `Qwen4-35B-A3B`).
 
-As for every `--tp 2` run, the Main KV types are `bf16` and `int8` only, so the default `fp8` is
-rejected at startup. The split projections sum their halves in a different order and round each
+As for every `--tp 2` run, the supported Main KV types are `bf16`, `int8`, `fp8` and `nvfp4` (`k8v4`
+is rejected at startup). The split projections sum their halves in a different order and round each
 partial to BF16, so a tp 2 perplexity is close to a single-GPU one of the same artifact but not
 bit-identical: compare tp 2 runs with tp 2 runs. The score tile's workspace is about twice the
 single-GPU one, roughly 1 GiB on each GPU for a 248,320-token vocabulary.

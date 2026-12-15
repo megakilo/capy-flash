@@ -415,9 +415,10 @@ void TextContext::validate_tensor_parallel_qwen4() {
             // geometry is registered for these caches only (softmax_attention.h).
             if (!config_.sparse_attention && view.storage != KvCacheStorage::BFloat16 &&
                 view.storage != KvCacheStorage::Int8Group64 &&
+                view.storage != KvCacheStorage::Fp8E4M3Row256 &&
                 view.storage != KvCacheStorage::Nvfp4Group16) {
                 throw std::invalid_argument("tensor-parallel attention supports only BF16, "
-                                            "INT8-G64 and NVFP4-G16 KV caches");
+                                            "INT8-G64, FP8-E4M3FN-row256 and NVFP4-G16 KV caches");
             }
             if ((config_.sparse_attention && !cache.has_qsa_index()) ||
                 view.num_kv_heads != dimension(shard_config_->attention->num_key_value_heads) ||

@@ -24,6 +24,7 @@ struct Options {
     int tp                      = 1;
     std::vector<int> devices; // One id per tensor-parallel rank; {device} at tp 1.
     ninfer::KvCacheStorage kv           = ninfer::KvCacheStorage::Fp8E4M3Row256;
+    ninfer::RoutedExpertBackend experts = ninfer::RoutedExpertBackend::Offload;
     bool quick                          = false;
     bool embedding_host                 = false;
     ninfer::product::LogLevel log_level = ninfer::product::LogLevel::Info;

@@ -15,8 +15,10 @@ void validate_tensor_parallel_options(const EngineOptions& options) {
     }
     if (options.kv_cache != KvCacheStorage::BFloat16 &&
         options.kv_cache != KvCacheStorage::Int8Group64 &&
+        options.kv_cache != KvCacheStorage::Fp8E4M3Row256 &&
         options.kv_cache != KvCacheStorage::Nvfp4Group16) {
-        throw std::invalid_argument("Engine tp 2 supports only bf16, int8 and nvfp4 KV caches");
+        throw std::invalid_argument(
+            "Engine tp 2 supports only bf16, int8, fp8 and nvfp4 KV caches");
     }
 }
 

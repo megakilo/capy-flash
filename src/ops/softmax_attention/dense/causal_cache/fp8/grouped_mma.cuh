@@ -72,9 +72,11 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
     const int live_row_tiles = (tile_tokens * Geometry::GroupSize + 15) / 16;
     const int partial_width  = ParallelQueries ? full_width : TokenTile;
     const int partial_begin  = ParallelQueries ? column_begin : 0;
-    const int split          = static_cast<int>(blockIdx.y);
-    const int batch          = MultiBatch ? static_cast<int>(blockIdx.z) : 0;
-    const int split_count    = static_cast<int>(gridDim.y);
+    // Splits are the slowest grid axis: a row's live splits precede the idle capacity of every
+    // row, so live CTAs stay contiguous in launch order and spread over the SMs.
+    const int split       = static_cast<int>(blockIdx.z);
+    const int batch       = MultiBatch ? static_cast<int>(blockIdx.y) : 0;
+    const int split_count = static_cast<int>(gridDim.z);
     const int tid            = static_cast<int>(threadIdx.x);
     const int warp           = tid >> 5;
     const int lane           = tid & 31;
@@ -112,18 +114,31 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
     const std::int32_t last_pos  = ParallelQueries ? global_last_pos : positions[TokenTile - 1];
     if (first_pos < 0 || last_pos < 0 || last_pos >= logical_capacity) return;
 
-    const int window             = last_pos + 1;
-    const int active_split_count = partition.active(window);
-    if (split >= active_split_count) return;
-
-    const int logical_tiles    = div_up(window, Bc);
-    const int first_owned_tile = split * logical_tiles / active_split_count;
-    const int end_owned_tile   = (split + 1) * logical_tiles / active_split_count;
-    const int split_start      = first_owned_tile * Bc;
-    const int split_end        = min(end_owned_tile * Bc, window);
-    const int first_tile       = split_start;
-    const int key_blocks       = div_up(split_end - first_tile, Bc);
-    const int first_page       = first_tile >> kPagedKVPageShift;
+    const int window = last_pos + 1;
+    // Balanced partition (the plan's contract); a split past the row's work is idle capacity.
+    const auto owned = ParallelQueries ? causal_split_share(partition, window, split)
+                                       : causal_split_run(partition, window, split);
+    if (owned.begin >= window) {
+        // Idle split of this row. Inside the row's bound() the merge reads it: leave an empty
+        // softmax there instead of whatever an earlier call stored.
+        if (split < partition.bound(window)) {
+            for (int row = tid; row < tile_tokens * Geometry::GroupSize; row += Threads) {
+                int q_head = 0;
+                int token  = 0;
+                causal_row_to_qt<Geometry>(row, kv_head, q_head, token);
+                const auto index = causal_stat_index<Geometry>(q_head, partial_begin + token, split,
+                                                               partial_width);
+                partial_m[index] = -CUDART_INF_F;
+                partial_l[index] = 0.0F;
+            }
+        }
+        return;
+    }
+    const int split_start = owned.begin;
+    const int split_end   = owned.end;
+    const int first_tile  = split_start;
+    const int key_blocks  = div_up(split_end - first_tile, Bc);
+    const int first_page  = first_tile >> kPagedKVPageShift;
 
     if constexpr (CacheInput::writes_cache) {
         // One warp owns the complete D256 K row and then the complete V row. This is the

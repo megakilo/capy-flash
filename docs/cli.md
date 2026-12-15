@@ -315,7 +315,7 @@ keeps them on the staged copies. [`tools/tp2/mailbox_probe.cu`](../tools/README.
 checks the mailbox on a machine without loading a model.
 
 Tensor parallelism covers ordinary decoding, `--spec mtp` and `--spec dflash2` of the dense
-architecture with `bf16`, `int8` or `nvfp4` KV. The `nvfp4` cache (v0.4.2) is about 1.8× denser than
+architecture with `bf16`, `int8`, `fp8` or `nvfp4` KV. The `nvfp4` cache (v0.4.2) is about 1.8× denser than
 `int8`; measured on two RTX 5070 Ti with the QUASAR artifact it leaves ~2 GiB more per board at a
 262,144-token context with perplexity and GSM8K unchanged, and costs +4…8 % per decode round with
 MTP3 and +4…17 % with DFlash2 (whose acceptance also drops 10-15 points) from 55k to 210k prompt

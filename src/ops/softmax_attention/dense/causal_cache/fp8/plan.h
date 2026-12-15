@@ -16,7 +16,8 @@ struct Fp8KvCausalPlan {
 };
 
 Fp8KvCausalPlan make_fp8_kv_causal_plan(int heads, int width, int batch,
-                                        CausalAttentionExecutionEnvelope envelope);
+                                        CausalAttentionExecutionEnvelope envelope,
+                                        int sms = kCausalAttentionSmCount);
 std::size_t fp8_kv_workspace_bytes(int heads, int batch, int min_width, int max_width,
                                    CausalAttentionExecutionEnvelope envelope);
 

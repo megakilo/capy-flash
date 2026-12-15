@@ -1220,16 +1220,21 @@ constexpr std::int32_t kPartialWords = kHeadDim + 2;
 // FP32 online softmax, then O += P V with FP16 MMA where P is rounded to FP16.
 //   BF16 cache (BF16 K, FP16 V): S uses BF16 MMA on the stored rows; K/V tiles are double-buffered
 //   through cp.async.
-//   Quantized caches (K always Hadamard-rotated): one codes buffer, widened to FP16 tiles and
-//   refilled through cp.async with the next tile right after the widening, so the copies overlap
-//   S, the softmax and PV. S stays in registers; the four warps exchange only their row maxima
-//   and sums. Q is rotated like K and rounded to FP16 and S uses FP16 MMA. A
-//   row-scaled E4M3 plane widens exactly and applies its per-key scale afterwards (K to S, V folded
-//   into P before rounding); an int8 G64 plane widens with its group scales (one FP16 rounding),
-//   which are staged with the codes, eight codes per item so that a warp's stores are
-//   conflict-free;
-//   an NVFP4 G16 plane widens exactly with its group scales. A rotated V leaves O in the rotated
-//   domain, so the epilogue rotates each head's row back (the rotation is its own inverse).
+//   Quantized caches (K always Hadamard-rotated): one codes buffer, refilled through cp.async
+//   with the next tile right after widening so the copies overlap S, the softmax and PV. S stays
+//   in registers; the four warps exchange only their row maxima and sums.
+//   - Row-scaled FP8 E4M3 K (Fp8E4M3Row256 and K8V4): Q is rotated and row-quantized to E4M3FN
+//     with an FP32 row scale; K codes are staged directly with swizzle into two 8 KiB buffers
+//     (`codes[0][0]` and the upper half of `k[0]`, disjoint from P and `red_sum` in the lower
+//     half), eliminating K widening completely, and S uses hardware block-scaled FP8 MMA
+//     (`mma_fp8_e4m3`, m16n8k32) with per-row Q/K scales applied in FP32 afterwards. V widens to
+//     FP16 (bank-conflict-free 8 codes/item for FP8, or NVFP4 G16 for K8V4); FP8 V row scales
+//     fold into P before rounding.
+//   - INT8 G64 and NVFP4 G16 K: Q is rotated and rounded to FP16, K and V widen to FP16 tiles,
+//     and S uses FP16 MMA; INT8 group scales are staged with the codes, eight codes per item so
+//     that a warp's stores are conflict-free.
+//   A rotated V leaves O in the rotated domain, so the epilogue rotates each head's row back (the
+//   rotation is its own inverse).
 // With `partial` null the CTA owns the whole selection and writes normalized output; otherwise it
 // covers keys [split * split_keys, +split_keys) and writes its partial state.
 namespace mma_attention {
@@ -1313,6 +1318,11 @@ __device__ __forceinline__ int swizzle(int row, int chunk) {
     return row * kRowBytes + ((chunk ^ (row & 7)) << 4);
 }
 
+// Byte offset of 16-byte chunk `chunk` (0..15) of row `row` in a swizzled 256-byte-row FP8 tile.
+__device__ __forceinline__ int swizzle_fp8(int row, int chunk) {
+    return row * kHeadDim + ((chunk ^ (row & 7)) << 4);
+}
+
 __device__ __forceinline__ unsigned pack_half2(float a, float b) {
     const __half2 h = __floats2half2_rn(a, b);
     return *reinterpret_cast<const unsigned*>(&h);
@@ -1347,6 +1357,22 @@ __device__ __forceinline__ void widen_tile(const std::uint8_t* codes, const KeyR
                 *reinterpret_cast<int4*>(&target[swizzle(j, 2 * group + 1)]) = wide.hi;
             }
         }
+    } else if constexpr (C == Codec::Fp8Row) {
+        // Eight codes per item: the 32 lanes of a warp store 32 distinct 16-byte chunks of one
+        // row, spreading stores across all shared-memory banks without conflicts.
+        static_assert((kKeys * 32) % kThreads == 0);
+#pragma unroll
+        for (int item = tid; item < kKeys * 32; item += kThreads) {
+            const int j       = item / 32;
+            const int chunk   = item % 32;
+            const uint2 bytes = *reinterpret_cast<const uint2*>(&codes[j * kHeadDim + chunk * 8]);
+            const auto* pairs = reinterpret_cast<const std::uint16_t*>(&bytes);
+            uint4 wide;
+            auto* halves = reinterpret_cast<__half2*>(&wide);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) { halves[i] = kv_cache_fp8_code2_to_half2(pairs[i]); }
+            *reinterpret_cast<uint4*>(&target[swizzle(j, chunk)]) = wide;
+        }
     } else {
         // Unrolled (kKeys * 16 / kThreads = 4 items per thread): the group-scale loads of all items
         // issue before the first is used instead of one dependent round trip per item.
@@ -1357,24 +1383,18 @@ __device__ __forceinline__ void widen_tile(const std::uint8_t* codes, const KeyR
             const int chunk   = item % 16;
             const uint4 bytes = *reinterpret_cast<const uint4*>(&codes[j * kHeadDim + chunk * 16]);
             uint4 wide[2];
-            auto* halves = reinterpret_cast<__half2*>(wide);
-            if constexpr (C == Codec::Fp8Row) {
-                const auto* pairs = reinterpret_cast<const std::uint16_t*>(&bytes);
+            auto* halves     = reinterpret_cast<__half2*>(wide);
+            const KeyRow key = rows[j];
+            const __half s   = key.row >= 0 ? key_row_data<__half>(scales, key, page_rows,
+                                                                   kKVCacheInt8Groups)[chunk / 4]
+                                            : __float2half_rn(0.0F);
+            const __half2 s2 = __halves2half2(s, s);
+            const auto* ints = reinterpret_cast<const std::int8_t*>(&bytes);
 #pragma unroll
-                for (int i = 0; i < 8; ++i) { halves[i] = kv_cache_fp8_code2_to_half2(pairs[i]); }
-            } else {
-                const KeyRow key = rows[j];
-                const __half s   = key.row >= 0 ? key_row_data<__half>(scales, key, page_rows,
-                                                                       kKVCacheInt8Groups)[chunk / 4]
-                                                : __float2half_rn(0.0F);
-                const __half2 s2 = __halves2half2(s, s);
-                const auto* ints = reinterpret_cast<const std::int8_t*>(&bytes);
-#pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    const __half2 x = __halves2half2(__short2half_rn(ints[2 * i]),
-                                                     __short2half_rn(ints[2 * i + 1]));
-                    halves[i]       = __hmul2(x, s2);
-                }
+            for (int i = 0; i < 8; ++i) {
+                const __half2 x = __halves2half2(__short2half_rn(ints[2 * i]),
+                                                 __short2half_rn(ints[2 * i + 1]));
+                halves[i]       = __hmul2(x, s2);
             }
             *reinterpret_cast<uint4*>(&target[swizzle(j, 2 * chunk)])     = wide[0];
             *reinterpret_cast<uint4*>(&target[swizzle(j, 2 * chunk + 1)]) = wide[1];
@@ -1438,6 +1458,7 @@ __global__ void __launch_bounds__(mma_attention::kThreads)
     constexpr bool kQuantized      = Storage != KvCacheStorage::BFloat16;
     constexpr ProfileCodecs codecs = profile_codecs(Storage);
     constexpr bool kKeyRowScale    = kQuantized && codecs.k == Codec::Fp8Row;
+    constexpr bool kFp8Key         = kKeyRowScale;
     constexpr bool kValueRowScale  = kQuantized && codecs.v == Codec::Fp8Row;
     constexpr bool kRotatedValue   = kQuantized && codecs.v_rotated;
     // Int8 G64 K and V: the group scales are staged with the codes (K's into `rows`, V's into the
@@ -1470,6 +1491,11 @@ __global__ void __launch_bounds__(mma_attention::kThreads)
         return {paged_kv_physical_page(table, token),
                 kv_head * kPagedKVPageSize + (token & kPagedKVPageMask)};
     };
+    // Two 8 KiB swizzled FP8 K buffers for kFp8Key: `codes[0][0]` and the upper half of `k[0]`,
+    // disjoint from P and `red_sum` in the lower half of `k[0]`.
+    auto k_fp8_buf = [&](int buf) -> std::uint8_t* {
+        return buf == 0 ? sh.codes[0][0] : sh.k[0] + kKeys * kHeadDim;
+    };
     // Gather keys [base, base + kKeys) of the selection into buffer `buf`; missing keys are zero.
     auto stage = [&](int buf, int base) {
         if constexpr (!kQuantized) {
@@ -1490,7 +1516,8 @@ __global__ void __launch_bounds__(mma_attention::kThreads)
                 cp_async_zfill<16, Cache::cg>(&sh.v[buf][offset], v_src + chunk * 8, bytes);
             }
         } else {
-            // Each row's codes in 16-byte chunks, unswizzled; the widening pass swizzles.
+            // Each row's codes in 16-byte chunks: FP8 K stages swizzled directly for hardware FP8
+            // MMA; other planes stage unswizzled and the widening pass swizzles.
             if constexpr (kStagedScales) {
                 static_assert(sizeof(sh.rows[0]) == kKeys * kKVCacheInt8Groups * 2 &&
                               sizeof(sh.k_scale) + sizeof(sh.v_scale) ==
@@ -1507,9 +1534,10 @@ __global__ void __launch_bounds__(mma_attention::kThreads)
                     cp_async_zfill<8>(dst + j * 8, src, key.row >= 0 ? 8 : 0);
                 }
             } else {
-                if (tid < kKeys) { sh.rows[buf][tid] = key_row(base, tid); }
+                if (tid < kKeys) { sh.rows[0][tid] = key_row(base, tid); }
             }
-            const auto plane = [&](std::uint8_t* dst, const void* pages, int row_bytes) {
+            const auto plane = [&](std::uint8_t* dst, const void* pages, int row_bytes,
+                                   bool swizzled) {
                 const int chunks = row_bytes / 16;
 #pragma unroll 4
                 for (int item = tid; item < kKeys * chunks; item += kThreads) {
@@ -1519,12 +1547,18 @@ __global__ void __launch_bounds__(mma_attention::kThreads)
                     const std::uint8_t* src =
                         key.row >= 0 ? key_row_data<std::uint8_t>(pages, key, page_rows, row_bytes)
                                      : static_cast<const std::uint8_t*>(pages);
-                    cp_async_zfill<16, Cache::cg>(&dst[j * kHeadDim + chunk * 16], src + chunk * 16,
+                    const int dst_off =
+                        swizzled ? swizzle_fp8(j, chunk) : (j * kHeadDim + chunk * 16);
+                    cp_async_zfill<16, Cache::cg>(&dst[dst_off], src + chunk * 16,
                                                   key.row >= 0 ? 16 : 0);
                 }
             };
-            plane(sh.codes[buf][0], a.k_pages, code_bytes(codecs.k));
-            plane(sh.codes[buf][1], a.v_pages, code_bytes(codecs.v));
+            if constexpr (kFp8Key) {
+                plane(k_fp8_buf(buf), a.k_pages, code_bytes(codecs.k), true);
+            } else {
+                plane(sh.codes[0][0], a.k_pages, code_bytes(codecs.k), false);
+            }
+            plane(sh.codes[0][1], a.v_pages, code_bytes(codecs.v), false);
         }
     };
 
@@ -1532,6 +1566,7 @@ __global__ void __launch_bounds__(mma_attention::kThreads)
     cp_commit();
 
     // The query group, rows past the group zero.
+    float* q_scale_s = reinterpret_cast<float*>(sh.k[0] + kRows * kHeadDim);
     if constexpr (!kQuantized) {
         for (int item = tid; item < kRows * kChunks; item += kThreads) {
             const int h     = item / kChunks;
@@ -1545,6 +1580,37 @@ __global__ void __launch_bounds__(mma_attention::kThreads)
                     chunk * 8);
             }
             *reinterpret_cast<uint4*>(&sh.q_ptr()[swizzle(h, chunk)]) = value;
+        }
+    } else if constexpr (kFp8Key) {
+        // One warp per head: rotate, row-quantize to E4M3FN and store swizzled for mma_fp8_e4m3.
+        static_assert(kRows * kHeadDim + kRows * static_cast<int>(sizeof(float)) <= kTileBytes);
+        for (int h = warp; h < kRows; h += kThreads / 32) {
+            float values[8] = {};
+            float qs        = 0.0F;
+            float inv       = 0.0F;
+            if (h < group) {
+                const std::int64_t base =
+                    (static_cast<std::int64_t>(column) * a.query_heads + kv_head * group + h) *
+                    kHeadDim;
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    values[r] = __bfloat162float(a.q[base + lane_id + 32 * r]);
+                }
+                normalized_hadamard_d256_inplace(values, lane_id);
+                float local_absmax = 0.0F;
+#pragma unroll
+                for (float v : values) { local_absmax = fmaxf(local_absmax, fabsf(v)); }
+                const float absmax = warp_max(local_absmax, 0xffffffffu);
+                qs                 = absmax > 0.0F ? absmax / kKVCacheFp8MaxFinite : 0.0F;
+                inv                = qs > 0.0F ? 1.0F / qs : 0.0F;
+            }
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const int d = lane_id + 32 * r;
+                sh.q_ptr()[swizzle_fp8(h, d >> 4) + (d & 15)] =
+                    h < group ? kv_cache_fp8_quant_code(values[r], inv) : std::uint8_t{0};
+            }
+            if (lane_id == 0) { q_scale_s[h] = qs; }
         }
     } else {
         // One warp per head: lane l rotates dimensions l + 32 r, then stores them as FP16.
@@ -1574,15 +1640,20 @@ __global__ void __launch_bounds__(mma_attention::kThreads)
     }
     __syncthreads();
 
-    // Q fragments for all sixteen K-steps stay in registers.
-    unsigned qf[kHeadDim / 16][4];
+    // Q fragments for all K-steps stay in registers (8 steps for FP8 m16n8k32, 16 for FP16/BF16).
+    constexpr int kQSteps = kFp8Key ? kHeadDim / 32 : kHeadDim / 16;
+    unsigned qf[kQSteps][4];
 #pragma unroll
-    for (int step = 0; step < kHeadDim / 16; ++step) {
+    for (int step = 0; step < kQSteps; ++step) {
+        const int off = kFp8Key ? swizzle_fp8(lane_id & 15, 2 * step + (lane_id >> 4))
+                                : swizzle(lane_id & 15, 2 * step + (lane_id >> 4));
         ldmatrix_x4(qf[step][0], qf[step][1], qf[step][2], qf[step][3],
-                    smem_addr(&sh.q_ptr()[swizzle(lane_id & 15, 2 * step + (lane_id >> 4))]));
+                    smem_addr(&sh.q_ptr()[off]));
     }
-    // Every warp holds its Q fragments before Q's region is reused (the first widened K tile, or
-    // the rotated-V epilogue's row buffer when the CTA has no key at all).
+    const float q_scale_lo = kFp8Key ? q_scale_s[gid] * a.scale : a.scale;
+    const float q_scale_hi = kFp8Key ? q_scale_s[gid + 8] * a.scale : a.scale;
+    // Every warp holds its Q fragments before Q's region is reused (the first widened K tile, the
+    // second swizzled FP8 K buffer, or the rotated-V epilogue's row buffer when count == 0).
     __syncthreads();
 
     // This warp's output features [64 * warp, +64): eight n8 tiles.
@@ -1595,61 +1666,93 @@ __global__ void __launch_bounds__(mma_attention::kThreads)
         // while S (in registers), the softmax and PV run. The four warps exchange only their
         // row maxima (red_max) and row sums (after P in the K tile).
         float* red_sum = reinterpret_cast<float*>(sh.k[0] + kRows * kPStride * 2);
-        static_assert(kRows * kPStride * 2 + (kThreads / 32) * kRows * 4 <= kTileBytes);
-        for (int base = first; base < count; base += kKeys) {
+        static_assert(kRows * kPStride * 2 + (kThreads / 32) * kRows * 4 <= kKeys * kHeadDim &&
+                      2 * kKeys * kHeadDim <= kTileBytes);
+        int buf = 0;
+        for (int base = first; base < count; base += kKeys, buf ^= 1) {
             cp_wait<0>();
             __syncthreads(); // tile codes landed; every warp is done with the previous P and V
+            // Issue row-scale global loads before widening so their latency overlaps widening.
+            float ks_reg = 0.0F;
+            float vs_reg = 0.0F;
+            if constexpr (kKeyRowScale || kValueRowScale) {
+                if (tid < kKeys) {
+                    const KeyRow key = sh.rows[0][tid];
+                    if constexpr (kKeyRowScale) {
+                        ks_reg = key.row >= 0 ? __half2float(*key_row_data<__half>(
+                                                    a.k_scales, key, page_rows, 1))
+                                              : 0.0F;
+                    }
+                    if constexpr (kValueRowScale) {
+                        vs_reg = key.row >= 0 ? __half2float(*key_row_data<__half>(
+                                                    a.v_scales, key, page_rows, 1))
+                                              : 0.0F;
+                    }
+                }
+            }
             if constexpr (kStagedScales) {
                 widen_int8_staged(sh.codes[0][0], reinterpret_cast<const __half*>(sh.rows[0]),
                                   sh.k[0], tid);
                 widen_int8_staged(sh.codes[0][1], reinterpret_cast<const __half*>(sh.k_scale),
                                   sh.v[0], tid);
+            } else if constexpr (kFp8Key) {
+                widen_tile<codecs.v>(sh.codes[0][1], sh.rows[0], a.v_scales, page_rows, sh.v[0],
+                                     tid);
             } else {
                 widen_tile<codecs.k>(sh.codes[0][0], sh.rows[0], a.k_scales, page_rows, sh.k[0],
                                      tid);
                 widen_tile<codecs.v>(sh.codes[0][1], sh.rows[0], a.v_scales, page_rows, sh.v[0],
                                      tid);
             }
-            if (tid < kKeys) {
-                const KeyRow key = sh.rows[0][tid];
-                if constexpr (kKeyRowScale) {
-                    sh.k_scale[tid] =
-                        key.row >= 0
-                            ? __half2float(*key_row_data<__half>(a.k_scales, key, page_rows, 1))
-                            : 0.0F;
-                }
-                if constexpr (kValueRowScale) {
-                    sh.v_scale[tid] =
-                        key.row >= 0
-                            ? __half2float(*key_row_data<__half>(a.v_scales, key, page_rows, 1))
-                            : 0.0F;
+            if constexpr (kKeyRowScale || kValueRowScale) {
+                if (tid < kKeys) {
+                    if constexpr (kKeyRowScale) { sh.k_scale[tid] = ks_reg; }
+                    if constexpr (kValueRowScale) { sh.v_scale[tid] = vs_reg; }
                 }
             }
             __syncthreads(); // K, V and the scales visible; the codes buffer and rows are free
-            if (base + kKeys < count) { stage(0, base + kKeys); }
+            if (base + kKeys < count) { stage(kFp8Key ? (buf ^ 1) : 0, base + kKeys); }
             cp_commit();
 
             // S for keys [8 * warp, +8), rows gid and gid + 8.
             float c[4] = {0.0F, 0.0F, 0.0F, 0.0F};
             {
                 const int key = warp * 8 + (lane_id & 7);
+                if constexpr (kFp8Key) {
+                    const std::uint8_t* k_tile = k_fp8_buf(buf);
 #pragma unroll
-                for (int pair = 0; pair < kHeadDim / 32; ++pair) {
-                    unsigned b[4];
-                    ldmatrix_x4(b[0], b[1], b[2], b[3],
-                                smem_addr(&sh.k[0][swizzle(key, 4 * pair + (lane_id >> 3))]));
-                    mma_f16(c[0], c[1], c[2], c[3], qf[2 * pair][0], qf[2 * pair][1],
-                            qf[2 * pair][2], qf[2 * pair][3], b[0], b[1]);
-                    mma_f16(c[0], c[1], c[2], c[3], qf[2 * pair + 1][0], qf[2 * pair + 1][1],
-                            qf[2 * pair + 1][2], qf[2 * pair + 1][3], b[2], b[3]);
+                    for (int pair = 0; pair < kHeadDim / 64; ++pair) {
+                        unsigned b[4];
+                        ldmatrix_x4(
+                            b[0], b[1], b[2], b[3],
+                            smem_addr(&k_tile[swizzle_fp8(key, 4 * pair + (lane_id >> 3))]));
+                        mma_fp8_e4m3(c[0], c[1], c[2], c[3], qf[2 * pair][0], qf[2 * pair][1],
+                                     qf[2 * pair][2], qf[2 * pair][3], b[0], b[1]);
+                        mma_fp8_e4m3(c[0], c[1], c[2], c[3], qf[2 * pair + 1][0],
+                                     qf[2 * pair + 1][1], qf[2 * pair + 1][2], qf[2 * pair + 1][3],
+                                     b[2], b[3]);
+                    }
+                } else {
+#pragma unroll
+                    for (int pair = 0; pair < kHeadDim / 32; ++pair) {
+                        unsigned b[4];
+                        ldmatrix_x4(b[0], b[1], b[2], b[3],
+                                    smem_addr(&sh.k[0][swizzle(key, 4 * pair + (lane_id >> 3))]));
+                        mma_f16(c[0], c[1], c[2], c[3], qf[2 * pair][0], qf[2 * pair][1],
+                                qf[2 * pair][2], qf[2 * pair][3], b[0], b[1]);
+                        mma_f16(c[0], c[1], c[2], c[3], qf[2 * pair + 1][0], qf[2 * pair + 1][1],
+                                qf[2 * pair + 1][2], qf[2 * pair + 1][3], b[2], b[3]);
+                    }
                 }
             }
             const int col    = warp * 8 + 2 * lid;
             const bool live0 = base + col < count, live1 = base + col + 1 < count;
-            const float s0 = kKeyRowScale ? a.scale * sh.k_scale[col] : a.scale;
-            const float s1 = kKeyRowScale ? a.scale * sh.k_scale[col + 1] : a.scale;
-            float x[4]     = {live0 ? c[0] * s0 : -CUDART_INF_F, live1 ? c[1] * s1 : -CUDART_INF_F,
-                          live0 ? c[2] * s0 : -CUDART_INF_F, live1 ? c[3] * s1 : -CUDART_INF_F};
+            const float k0   = kKeyRowScale ? sh.k_scale[col] : 1.0F;
+            const float k1   = kKeyRowScale ? sh.k_scale[col + 1] : 1.0F;
+            float x[4]       = {live0 ? c[0] * (q_scale_lo * k0) : -CUDART_INF_F,
+                                live1 ? c[1] * (q_scale_lo * k1) : -CUDART_INF_F,
+                                live0 ? c[2] * (q_scale_hi * k0) : -CUDART_INF_F,
+                                live1 ? c[3] * (q_scale_hi * k1) : -CUDART_INF_F};
             float max_lo = fmaxf(x[0], x[1]), max_hi = fmaxf(x[2], x[3]);
 #pragma unroll
             for (int offset = 1; offset < 4; offset <<= 1) {

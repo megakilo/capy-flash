@@ -68,9 +68,10 @@ void TextContext::validate_tensor_parallel_mtp() {
         const PagedKVBatchLayerView view = rank_mtp_cache(rank).batch_layer_view(0);
         if (view.storage != KvCacheStorage::BFloat16 &&
             view.storage != KvCacheStorage::Int8Group64 &&
+            view.storage != KvCacheStorage::Fp8E4M3Row256 &&
             view.storage != KvCacheStorage::Nvfp4Group16) {
             throw std::invalid_argument("tensor-parallel MTP attention supports only BF16, "
-                                        "INT8-G64 and NVFP4-G16 KV caches");
+                                        "INT8-G64, FP8-E4M3FN-row256 and NVFP4-G16 KV caches");
         }
         if (view.num_kv_heads != dimension(shard_config_->attention->num_key_value_heads) ||
             view.head_dim != dimension(shard_config_->attention->head_dim)) {

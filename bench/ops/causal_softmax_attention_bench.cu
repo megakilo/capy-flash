@@ -53,7 +53,7 @@ struct Geometry {
 };
 
 constexpr Geometry kH24Kv4{"d256-h24-kv4", 24, 4};
-// The tp 2 half of 24/4: only BF16, INT8 and NVFP4 caches register it, so `all` omits it.
+// The tp 2 half of 24/4: only BF16, INT8, FP8 and NVFP4 caches register it, so `all` omits it.
 constexpr Geometry kH12Kv2{"d256-h12-kv2", 12, 2};
 
 struct Options {
@@ -309,8 +309,9 @@ Options parse_options(int argc, char** argv) {
         usage("cached entry is B=1 only");
     }
     if (options.geometry == GeometryChoice::H12Kv2 && options.kv != KvChoice::Bf16 &&
-        options.kv != KvChoice::Int8 && options.kv != KvChoice::Nvfp4) {
-        usage("d256-h12-kv2 supports only bf16, int8 and nvfp4 caches");
+        options.kv != KvChoice::Int8 && options.kv != KvChoice::Fp8 &&
+        options.kv != KvChoice::Nvfp4) {
+        usage("d256-h12-kv2 supports only bf16, int8, fp8 and nvfp4 caches");
     }
     if (options.profile &&
         (options.entry == Entry::Both || options.geometry == GeometryChoice::All ||

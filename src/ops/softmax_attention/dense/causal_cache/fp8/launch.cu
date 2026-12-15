@@ -1,7 +1,5 @@
 #include "ops/softmax_attention/dense/causal_cache/fp8/launch.h"
-#include "ops/softmax_attention/dense/causal_cache/fp8/instances.h"
-#include "ops/softmax_attention/dense/causal_cache/fp8/plan.h"
-#include "ops/softmax_attention/dense/causal_cache/fp8/template_launch.cuh"
+#include "ops/softmax_attention/dense/causal_cache/fp8/launch_impl.cuh"
 #include "ops/softmax_attention/dense/causal_cache/fp8/tiled_launch.h"
 #include "ops/kv_cache/append/launch.h"
 #include <stdexcept>
@@ -9,48 +7,7 @@
 namespace ninfer::ops::detail {
 namespace {
 
-template <class G, int Tokens, class Input, bool Writable>
-void grouped(const CausalAttentionOperands& p, Fp8KvCacheView<Writable> cache, Input input,
-             CausalKvPartition partition, CausalPartialView partial, cudaStream_t stream) {
-    using Instance    = Fp8KvGroupedInstance<G, Tokens>;
-    const auto invoke = [&]<bool MultiBatch, bool Masked>() {
-        launch_fp8_kv_grouped_mma<G, typename Instance::Schedule, MultiBatch, Masked>(
-            p, cache, input, partition, partial, stream);
-        launch_causal_natural_merge<G, typename Instance::Merge, MultiBatch, Masked, false>(
-            p, cache.valid_columns, partition, partial, stream);
-    };
-    if (p.batch == 1) {
-        if (cache.valid_columns)
-            invoke.template operator()<false, true>();
-        else
-            invoke.template operator()<false, false>();
-    } else {
-        if (cache.valid_columns)
-            invoke.template operator()<true, true>();
-        else
-            invoke.template operator()<true, false>();
-    }
-}
-
-template <class G, class Input, bool Writable>
-void grouped_instance(const CausalAttentionOperands& p, Fp8KvCacheView<Writable> cache, Input input,
-                      CausalKvPartition partition, CausalPartialView partial, cudaStream_t stream) {
-    switch (p.width) {
-#define NINFER_FP8_GROUPED(T)                                                                      \
-    case T:                                                                                        \
-        return grouped<G, T>(p, cache, input, partition, partial, stream)
-        NINFER_FP8_GROUPED(1);
-        NINFER_FP8_GROUPED(2);
-        NINFER_FP8_GROUPED(3);
-        NINFER_FP8_GROUPED(4);
-        NINFER_FP8_GROUPED(5);
-        NINFER_FP8_GROUPED(6);
-        NINFER_FP8_GROUPED(7);
-        NINFER_FP8_GROUPED(8);
-#undef NINFER_FP8_GROUPED
-    }
-    throw std::logic_error("FP8 grouped plan exceeds the selected token tile");
-}
+using namespace fp8_kv_launch;
 
 template <class Input>
 void execute_grouped(const Tensor& q, const Tensor& positions, float scale,
@@ -65,32 +22,10 @@ void execute_grouped(const Tensor& q, const Tensor& positions, float scale,
     const auto p = make_causal_operands(q, positions, out, scale, plan.envelope.max_visible_keys);
     if (plan.query_heads == 24)
         grouped_instance<CausalD256H24Kv4>(p, view, input, plan.partition, partial.view(), stream);
+    else if (plan.query_heads == 12)
+        grouped_instance<CausalD256H12Kv2>(p, view, input, plan.partition, partial.view(), stream);
     else
         throw std::invalid_argument("FP8 attention: unsupported head geometry");
-}
-
-template <class G, int Tokens>
-void parallel_grouped(const CausalAttentionOperands& p, Fp8KvReadView cache,
-                      CausalKvPartition partition, CausalPartialView partial, cudaStream_t stream) {
-    using Instance    = Fp8KvGroupedInstance<G, Tokens>;
-    const auto invoke = [&]<bool MultiBatch, bool Masked>() {
-        launch_fp8_kv_grouped_mma<G, typename Instance::Schedule, MultiBatch, Masked, false,
-                                  CausalCachedInput, true>(p, cache, {}, partition, partial,
-                                                           stream);
-        launch_causal_natural_merge<G, typename Instance::Merge, MultiBatch, Masked, false>(
-            p, cache.valid_columns, partition, partial, stream);
-    };
-    if (p.batch == 1) {
-        if (cache.valid_columns)
-            invoke.template operator()<false, true>();
-        else
-            invoke.template operator()<false, false>();
-    } else {
-        if (cache.valid_columns)
-            invoke.template operator()<true, true>();
-        else
-            invoke.template operator()<true, false>();
-    }
 }
 
 void execute_parallel(const CausalAttentionOperands& p, Fp8KvReadView cache,
@@ -99,8 +34,9 @@ void execute_parallel(const CausalAttentionOperands& p, Fp8KvReadView cache,
     const auto partial = allocate_causal_partials(workspace, plan.query_heads, plan.width,
                                                   plan.partition.capacity, plan.batch);
     if (plan.query_heads == 24)
-        parallel_grouped<CausalD256H24Kv4, Fp8KvCausalPlan::kTokenTile>(p, cache, plan.partition,
-                                                                        partial.view(), stream);
+        parallel_grouped<CausalD256H24Kv4>(p, cache, plan.partition, partial.view(), stream);
+    else if (plan.query_heads == 12)
+        parallel_grouped<CausalD256H12Kv2>(p, cache, plan.partition, partial.view(), stream);
     else
         throw std::invalid_argument("FP8 attention: unsupported head geometry");
 }
@@ -112,7 +48,8 @@ void fp8_kv_append_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                              float scale, PagedKVBatchLayerView cache,
                              CausalAttentionExecutionEnvelope envelope, WorkspaceArena& workspace,
                              Tensor& out, cudaStream_t stream) {
-    const auto plan = make_fp8_kv_causal_plan(q.ne[1], q.ne[2], q.ne[3], envelope);
+    const auto plan =
+        make_fp8_kv_causal_plan(q.ne[1], q.ne[2], q.ne[3], envelope, causal_attention_sm_count());
     if (plan.family != Fp8KvFamily::Grouped) {
         kv_cache_append_batch_launch(k, v, positions, valid, rows, cache, stream);
         const auto p = make_causal_operands(q, positions, out, scale, envelope.max_visible_keys);
@@ -134,7 +71,8 @@ void fp8_kv_cached_attention(const Tensor& q, const Tensor& positions, float sca
                              const PagedKVLayerView& cache,
                              CausalAttentionExecutionEnvelope envelope, WorkspaceArena& workspace,
                              Tensor& out, cudaStream_t stream) {
-    const auto plan = make_fp8_kv_causal_plan(q.ne[1], q.ne[2], 1, envelope);
+    const auto plan =
+        make_fp8_kv_causal_plan(q.ne[1], q.ne[2], 1, envelope, causal_attention_sm_count());
     const auto view = single_row_paged_kv_batch_view(cache);
     if (plan.family == Fp8KvFamily::Tiled)
         fp8_kv_tiled_attention(

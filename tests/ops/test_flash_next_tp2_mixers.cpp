@@ -3,7 +3,8 @@
 // computation of the same global heads.
 //
 // QSA (12 attention layers + MTP): rank r holds KV head r and its 12 query heads (12/1); the
-// indexer is replicated. Per KV profile allowed at tp 2 (BF16, INT8-G64, NVFP4-G16):
+// indexer is replicated. Per KV profile allowed at tp 2 (BF16, INT8-G64, FP8-E4M3FN-row256,
+// NVFP4-G16):
 //  * append: each rank appends its KV head and the same indexer keys into its own planes;
 //  * select: the replicated indexer on each device returns exactly the selection of the
 //    single-device 24/2 layer (indices and counts), so the ranks need no exchange;
@@ -306,6 +307,8 @@ const char* profile_name(KvCacheStorage s) {
         return "BF16";
     case KvCacheStorage::Int8Group64:
         return "INT8";
+    case KvCacheStorage::Fp8E4M3Row256:
+        return "FP8";
     case KvCacheStorage::Nvfp4Group16:
         return "NVFP4";
     default:
@@ -323,7 +326,8 @@ int test_qsa() {
         {{kTokens - 4, kTokens - 3, kTokens - 2, kTokens - 1}, {1997, 1998, 2412, 2413}},
         {4, 3}};
     for (const KvCacheStorage storage :
-         {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Nvfp4Group16}) {
+         {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
+          KvCacheStorage::Nvfp4Group16}) {
         const std::string label = std::string("qsa tp2 ") + profile_name(storage);
         // Single device: 24/2.
         set_device(0);

@@ -50,7 +50,7 @@ What the mode rejects, and where the first check sits:
 | Rejected at tp 2 | First check |
 |---|---|
 | `--spec dflash2` without `--lm-head-draft` | `validate_options`; `validate_tensor_parallel` in [`load.cpp`](../../src/models/qwen3_5/load.cpp); planner |
-| KV storage other than `bf16`, `int8` and `nvfp4` | `validate_options`; `TextContext`: the head-local `[256,12,2]` attention geometry is registered for BF16, INT8-G64 and NVFP4-G16 only |
+| KV storage other than `bf16`, `int8`, `fp8` and `nvfp4` | `validate_options`; `TextContext`: the head-local `[256,12,2]` attention geometry is registered for BF16, INT8-G64, FP8-E4M3FN-row256 and NVFP4-G16 only |
 | nonzero Host State slots or Host KV bytes | `validate_options`; `ninfer-serve` turns omitted values into 0 and rejects explicit nonzero ones ([`serve_options.cpp`](../../src/serve/serve_options.cpp)) |
 | paired (two-parent) Q4/Q5 input projections | the split routes ([`tp2/attention_split.cpp`](../../src/models/qwen3_5/execution/tp2/attention_split.cpp), [`tp2/gdn_split.cpp`](../../src/models/qwen3_5/execution/tp2/gdn_split.cpp)), first reached by the forward's startup workspace sizing |
 | a shard shape without a registered problem | the Op's shape registry, as for any unregistered shape |

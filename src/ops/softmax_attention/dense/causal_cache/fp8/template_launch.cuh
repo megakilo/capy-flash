@@ -18,9 +18,9 @@ void launch_fp8_kv_grouped_mma(const CausalAttentionOperands& p, Fp8KvCacheView<
     if ((!ParallelQueries && p.width != S::kTokenTile) || MultiBatch != (p.batch > 1) ||
         Masked != (cache.valid_columns != nullptr) || partition.capacity < 1 ||
         partition.target > CausalKvPartition::kMaxSplits || partition.target < 1 ||
-        partition.key_shift < 6 || partition.key_shift > 12 ||
-        partition.capacity != partition.active(p.visible_capacity) || !partial.acc ||
-        !partial.maximum || !partial.sum)
+        (1 << partition.key_shift) < S::kKeyRows || partition.key_shift > 12 ||
+        !partition.balanced || partition.capacity != partition.bound(p.visible_capacity) ||
+        !partial.acc || !partial.maximum || !partial.sum)
         throw std::invalid_argument("FP8 grouped attention: invalid schedule/partials");
     if constexpr (Input::writes_cache)
         if (!input.k || !input.v) throw std::invalid_argument("FP8 append requires K/V");
@@ -31,8 +31,8 @@ void launch_fp8_kv_grouped_mma(const CausalAttentionOperands& p, Fp8KvCacheView<
         static FuncAttrPerDevice attribute;
         attribute.ensure(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
     }
-    const dim3 grid(G::KVHeads * (ParallelQueries ? div_up(p.width, S::kTokenTile) : 1),
-                    partition.capacity, p.batch);
+    const dim3 grid(G::KVHeads * (ParallelQueries ? div_up(p.width, S::kTokenTile) : 1), p.batch,
+                    partition.capacity);
     kernel<<<grid, S::kThreads, bytes, stream>>>(
         p.q, input, p.positions, cache.keys, cache.values, cache.key_scales, cache.value_scales,
         cache.tables, cache.valid_columns, cache.table_rows, cache.table_stride, p.width,

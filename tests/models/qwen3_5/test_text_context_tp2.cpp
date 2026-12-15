@@ -932,18 +932,29 @@ int parity() {
     RankStorage storage1(*execution.dev[1], shard, rows, KvCacheStorage::BFloat16, kWorkspace);
     PeerBinding peer(execution, events, rank1, storage1);
 
-    // Guard: the head-local attention has no FP8 KV route, so construction must reject it.
+    // Guard: the head-local attention has no K8V4 KV route, so construction must reject it,
+    // while FP8 KV is accepted at tp 2.
+    {
+        RankStorage k8v4_0(*execution.dev[0], shard, rows, KvCacheStorage::Fp8KeyNvfp4Value,
+                           1U << 20U);
+        RankStorage k8v4_1(*execution.dev[1], shard, rows, KvCacheStorage::Fp8KeyNvfp4Value,
+                           1U << 20U);
+        PeerBinding k8v4_peer(execution, events, rank1, k8v4_1);
+        bool rejected = false;
+        try {
+            exec::TextContext card(*execution.dev[0], rank0, *k8v4_0.work, qwen::PagedKVCacheView{},
+                                   *k8v4_0.state, *k8v4_0.round, k8v4_0.prefill_hidden, 64, 0, {},
+                                   &k8v4_0.decoder->text_kv, nullptr, &k8v4_peer.tp);
+        } catch (const std::invalid_argument&) { rejected = true; }
+        require(rejected, "tp2 TextContext accepted a K8V4 KV cache");
+    }
     {
         RankStorage fp8_0(*execution.dev[0], shard, rows, KvCacheStorage::Fp8E4M3Row256, 1U << 20U);
         RankStorage fp8_1(*execution.dev[1], shard, rows, KvCacheStorage::Fp8E4M3Row256, 1U << 20U);
         PeerBinding fp8_peer(execution, events, rank1, fp8_1);
-        bool rejected = false;
-        try {
-            exec::TextContext card(*execution.dev[0], rank0, *fp8_0.work, qwen::PagedKVCacheView{},
-                                   *fp8_0.state, *fp8_0.round, fp8_0.prefill_hidden, 64, 0, {},
-                                   &fp8_0.decoder->text_kv, nullptr, &fp8_peer.tp);
-        } catch (const std::invalid_argument&) { rejected = true; }
-        require(rejected, "tp2 TextContext accepted an FP8 KV cache");
+        exec::TextContext card(*execution.dev[0], rank0, *fp8_0.work, qwen::PagedKVCacheView{},
+                               *fp8_0.state, *fp8_0.round, fp8_0.prefill_hidden, 64, 0, {},
+                               &fp8_0.decoder->text_kv, nullptr, &fp8_peer.tp);
     }
 
     // A 64-token prompt in chunks of 48 and 16: the second chunk continues the KV and GDN state.

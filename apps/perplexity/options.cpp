@@ -32,11 +32,12 @@ std::string usage_text() {
            "(--corpus <manifest.json> [--quick] | --text <utf8-file>)\n"
            "       [--context N] [--stride N] [--prefill-chunk N] [--device N]\n"
            "       [--tp 1|2 --devices A,B]\n"
-           "       [--kv-dtype bf16|int8|fp8|nvfp4|k8v4] [--embedding-host]\n"
-           "       [--output <directory>]\n"
+           "       [--kv-dtype bf16|int8|fp8|nvfp4|k8v4] [--experts offload|resident]\n"
+           "       [--embedding-host] [--output <directory>]\n"
            "       [--log-level trace|debug|info|warning|error|critical|off]\n"
            "--tp 2 --devices A,B scores on two GPUs (rank 0 on A); it needs --kv-dtype "
-           "bf16|int8|nvfp4.\n"
+           "bf16|int8|fp8|nvfp4.\n"
+           "--experts resident keeps every routed expert on the GPUs (required for Qwen4-35B-A3B).\n"
            "--embedding-host reads the token embedding table in place from pinned host memory.\n"
            "--prefill-chunk N tokens per prefill step (multiple of 128, default 1024); a wider\n"
            "chunk reads each offloaded expert once for more tokens.\n";
@@ -80,6 +81,15 @@ Options parse_options(int argc, char** argv) {
             out.devices = ninfer::product::parse_devices(value("--devices"));
         } else if (option == "--kv-dtype") {
             out.kv = ninfer::product::parse_kv_dtype(value("--kv-dtype"));
+        } else if (option == "--experts") {
+            const std::string_view v = value("--experts");
+            if (v == "offload") {
+                out.experts = ninfer::RoutedExpertBackend::Offload;
+            } else if (v == "resident") {
+                out.experts = ninfer::RoutedExpertBackend::Resident;
+            } else {
+                usage_error("--experts must be offload or resident");
+            }
         } else if (option == "--embedding-host") {
             out.embedding_host = true;
         } else if (option == "--output") {

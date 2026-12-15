@@ -648,7 +648,7 @@ rank 1's stream into the same capture on rank 0, and before launch gates on rank
 work. Both ranks keep the same runtime reservation, and KV capacity is solved for the rank with less
 free device memory. Currently supported: ordinary, MTP and DFlash2 (requires `--lm-head-draft`)
 generation and CausalScoring, optionally with Vision, with KV in
-`bf16`/`int8`/`nvfp4`. The Vision tower and encode workspace exist only on
+`bf16`/`int8`/`fp8`/`nvfp4`. The Vision tower and encode workspace exist only on
 `vision_rank` (`--vision-device`): that rank encodes every item, the merged embeddings are copied by
 the other rank's stream, ordered by events, into its own handoff, and each rank scatters its own copy;
 the other rank allocates no encode region, and the difference is added back to its budget when solving

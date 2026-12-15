@@ -441,8 +441,8 @@ one GPU. A gather reads 5 KiB per token over PCIe: a few rows per decode round, 
 token in prefill.
 
 Tensor parallelism covers ordinary decoding, `--spec mtp` and `--spec dflash2 --lm-head-draft`,
-each with or without `--vision`, with `bf16`, `int8` or `nvfp4` KV. `--spec dflash2` without
-`--lm-head-draft` and the `fp8` and `k8v4` KV types are rejected at startup (`nvfp4` is accepted since v0.4.2, see [Two GPUs](../cli.md#two-gpus)), and so is a `--vision-device` outside
+each with or without `--vision`, with `bf16`, `int8`, `fp8` or `nvfp4` KV. `--spec dflash2` without
+`--lm-head-draft` and the `k8v4` KV type are rejected at startup (`nvfp4` is accepted since v0.4.2, see [Two GPUs](../cli.md#two-gpus)), and so is a `--vision-device` outside
 `--devices`.
 
 Serve writes human-readable operational records to stderr using

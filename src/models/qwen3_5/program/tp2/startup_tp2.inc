@@ -386,9 +386,10 @@ void validate_tensor_parallel_options(const execution::Parameters& parameters,
         }
         if (options.kv_cache != KvCacheStorage::BFloat16 &&
             options.kv_cache != KvCacheStorage::Int8Group64 &&
+            options.kv_cache != KvCacheStorage::Fp8E4M3Row256 &&
             options.kv_cache != KvCacheStorage::Nvfp4Group16) {
             throw std::invalid_argument(
-                "tensor-parallel attention supports only bf16, int8 and nvfp4 KV caches");
+                "tensor-parallel attention supports only bf16, int8, fp8 and nvfp4 KV caches");
         }
         // A candidate selector on rank 1 selects among the candidates of the split proposal head,
         // which both ranks merge; a head whole on rank 0 leaves rank 1 without them.

@@ -82,7 +82,7 @@ void packed_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
  * either contiguous device I32 [B] or an empty Tensor meaning every row has W live columns. This
  * dense/masked topology is chosen by the caller and never inferred by copying device metadata to
  * the host. B=1 accepts every positive W in the current prompt/decode domain; B=2..8 accepts
- * W=1..16. [256,12,2] takes BF16, INT8-G64 and NVFP4-G16 caches only.
+ * W=1..16. [256,12,2] takes BF16, INT8-G64, row-scaled FP8-E4M3FN, and NVFP4-G16 caches only.
  *
  * Let Vb be W for dense input or valid_columns[b] otherwise. For live column j<Vb with absolute
  * position p=positions[j,b], query head h attends cache rows [0,p] through table row
